@@ -118,20 +118,127 @@ export function resolveAssetUrl(rawUrl: string | null | undefined): string {
   return val;
 }
 
-export function getConfiguredApiBaseUrl(): string {
-  const raw = String(
-    (import.meta as { env?: { VITE_API_BASE_URL?: string } }).env?.VITE_API_BASE_URL || ''
-  ).trim();
-  if (!raw) return '';
+const CUSTOM_API_ORIGIN_KEY = 'kwg_verified_api_origin';
+
+function normalizeValidApiOrigin(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    const parsed = new URL(trimmed);
+    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:')) {
       return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
     }
   } catch {
     // ignore invalid URL
   }
   return '';
+}
+
+export function getEnvApiBaseUrl(): string {
+  const raw = String(
+    (import.meta as { env?: { VITE_API_BASE_URL?: string } }).env?.VITE_API_BASE_URL || ''
+  );
+  return normalizeValidApiOrigin(raw);
+}
+
+export function getSavedCustomApiBaseUrl(): string {
+  try {
+    return normalizeValidApiOrigin(localStorage.getItem(CUSTOM_API_ORIGIN_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+export function getConfiguredApiBaseUrl(): string {
+  return getEnvApiBaseUrl() || getSavedCustomApiBaseUrl();
+}
+
+export function clearSavedCustomApiBaseUrl(): void {
+  try {
+    localStorage.removeItem(CUSTOM_API_ORIGIN_KEY);
+  } catch {
+    // ignore
+  }
+  updateConnectionState({
+    status: isStaticGithubPagesOrigin() && !getEnvApiBaseUrl() ? 'static-no-backend' : 'checking',
+    message:
+      isStaticGithubPagesOrigin() && !getEnvApiBaseUrl()
+        ? 'GitHub Pages only serves static frontend files and has no backend API at this origin. Connect your deployed server.ts URL below or set VITE_API_BASE_URL.'
+        : null,
+    apiOrigin: getConfiguredApiBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : ''),
+  });
+}
+
+export async function verifyAndSaveBackendUrl(
+  rawUrl: string
+): Promise<{ ok: boolean; apiOrigin?: string; geminiConfigured?: boolean; error?: string }> {
+  const normalized = normalizeValidApiOrigin(rawUrl);
+  if (!normalized) {
+    return {
+      ok: false,
+      error: 'Enter a valid https:// backend URL (for example, https://kwg-arena-backend.onrender.com).',
+    };
+  }
+  if (/^https:\/\/ais-(dev|pre)-/i.test(normalized)) {
+    return {
+      ok: false,
+      error:
+        'AI Studio preview URLs sit behind a Google login redirect. Deploy server.ts on Render, Railway, or public Cloud Run and enter that public URL.',
+    };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 9000);
+    const res = await fetch(`${normalized}/api/health`, {
+      method: 'GET',
+      credentials: 'include',
+      signal: controller.signal,
+    });
+    window.clearTimeout(timer);
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      return {
+        ok: false,
+        error: 'That URL returned HTML instead of KWG Arena JSON health data.',
+      };
+    }
+    if (!res.ok || !parsed.ok || parsed.service !== 'kwg-arena-api') {
+      return {
+        ok: false,
+        error: String(parsed.error || 'URL did not respond as a healthy KWG Arena backend.'),
+      };
+    }
+    try {
+      localStorage.setItem(CUSTOM_API_ORIGIN_KEY, normalized);
+    } catch {
+      // ignore storage errors
+    }
+    const now = Date.now();
+    updateConnectionState({
+      status: 'connected',
+      message: null,
+      apiOrigin: normalized,
+      lastCheckedAt: now,
+      lastConnectedAt: now,
+    });
+    return {
+      ok: true,
+      apiOrigin: normalized,
+      geminiConfigured: Boolean(parsed.geminiConfigured),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Backend health check timed out. If using a free tier host, wait 20 seconds for wake-up and try again.'
+          : 'Could not connect to that backend URL (check HTTPS, server status, and CORS).',
+    };
+  }
 }
 
 export function isStaticGithubPagesOrigin(): boolean {

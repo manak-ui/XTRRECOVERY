@@ -23,15 +23,19 @@ import {
 import {
   ApiError,
   apiRequest,
+  clearSavedCustomApiBaseUrl,
   formatCurrency,
   formatDateTime,
   getConfiguredApiBaseUrl,
   getConnectionState,
+  getEnvApiBaseUrl,
+  getSavedCustomApiBaseUrl,
   getTelegramDisplayHandle,
   isStaticGithubPagesOrigin,
   normalizeTelegramSupportUrl,
   setAuthToken,
   subscribeConnectionStatus,
+  verifyAndSaveBackendUrl,
   type BackendConnectionState,
 } from '../api';
 import type { BanInfo, PlatformConfig, UserProfile } from '../types';
@@ -104,10 +108,38 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [localBan, setLocalBan] = useState<BanInfo | null>(banBanner);
   const [connState, setConnState] = useState<BackendConnectionState>(() => getConnectionState());
+  const [backendUrlInput, setBackendUrlInput] = useState(() => getSavedCustomApiBaseUrl());
+  const [backendLinking, setBackendLinking] = useState(false);
+  const [backendLinkMsg, setBackendLinkMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     return subscribeConnectionStatus(setConnState);
   }, []);
+
+  const handleConnectBackend = async () => {
+    if (backendLinking) return;
+    setBackendLinking(true);
+    setBackendLinkMsg(null);
+    setError(null);
+    try {
+      const result = await verifyAndSaveBackendUrl(backendUrlInput);
+      if (result.ok && result.apiOrigin) {
+        setBackendUrlInput(result.apiOrigin);
+        setBackendLinkMsg({
+          ok: true,
+          text: `Connected to ${result.apiOrigin}${result.geminiConfigured ? ' (Gemini AI Ready)' : ''}. You can sign in now.`,
+        });
+        window.dispatchEvent(new Event('online'));
+      } else {
+        setBackendLinkMsg({
+          ok: false,
+          text: result.error || 'Unable to verify backend server.',
+        });
+      }
+    } finally {
+      setBackendLinking(false);
+    }
+  };
 
   useEffect(() => {
     if (banBanner) {
@@ -317,15 +349,62 @@ export const AuthView: React.FC<AuthViewProps> = ({
               </div>
             )}
 
-            {isStaticGithubPagesOrigin() && !getConfiguredApiBaseUrl() && (
-              <div className="mt-5 border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs rounded-xl px-4 py-3 space-y-1.5 animate-fade-up">
-                <div className="font-extrabold flex items-center gap-2 text-amber-300">
-                  <ServerCrash className="w-4 h-4 shrink-0" />
-                  <span>Backend API Not Connected to GitHub Pages</span>
+            {isStaticGithubPagesOrigin() && !getEnvApiBaseUrl() && (
+              <div className="mt-5 border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs rounded-xl px-4 py-3 space-y-2.5 animate-fade-up">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-extrabold flex items-center gap-2 text-amber-300">
+                    <ServerCrash className="w-4 h-4 shrink-0" />
+                    <span>
+                      {getConfiguredApiBaseUrl()
+                        ? 'Custom Backend Server Linked'
+                        : 'Backend API Not Connected to GitHub Pages'}
+                    </span>
+                  </div>
+                  {getSavedCustomApiBaseUrl() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSavedCustomApiBaseUrl();
+                        setBackendUrlInput('');
+                        setBackendLinkMsg(null);
+                      }}
+                      className="text-[11px] font-bold text-rose-300 hover:underline cursor-pointer"
+                    >
+                      Disconnect
+                    </button>
+                  )}
                 </div>
-                <p className="leading-relaxed text-amber-100/90">
-                  GitHub Pages only hosts static files and cannot run login, wallet, or Gemini AI routes. Deploy <code className="font-mono text-white">server.ts</code> on a Node host (e.g. Render, Railway, or Cloud Run) with <code className="font-mono text-white">GEMINI_API_KEY</code>, then set <code className="font-mono text-white">VITE_API_BASE_URL</code> in GitHub Repository Variables and redeploy.
-                </p>
+                {!getConfiguredApiBaseUrl() && (
+                  <p className="leading-relaxed text-amber-100/90">
+                    GitHub Pages only serves static frontend files. Deploy <code className="font-mono text-white">server.ts</code> (Render / Railway / Cloud Run with <code className="font-mono text-white">GEMINI_API_KEY</code>) and paste its <code className="font-mono text-white">https://...</code> URL below, or set <code className="font-mono text-white">VITE_API_BASE_URL</code> in GitHub Repository Variables.
+                  </p>
+                )}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    value={backendUrlInput}
+                    onChange={(e) => setBackendUrlInput(e.target.value)}
+                    placeholder="https://your-backend.onrender.com"
+                    className="studio-input flex-1 px-3 py-2 rounded-lg text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={backendLinking || !backendUrlInput.trim()}
+                    onClick={() => void handleConnectBackend()}
+                    className="press-scale px-3.5 py-2 rounded-lg accent-btn disabled:opacity-50 text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    {backendLinking ? 'Verifying...' : 'Verify & Connect'}
+                  </button>
+                </div>
+                {backendLinkMsg && (
+                  <div
+                    className={`text-[11px] font-semibold ${
+                      backendLinkMsg.ok ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {backendLinkMsg.text}
+                  </div>
+                )}
               </div>
             )}
 

@@ -11,13 +11,9 @@ services:
         value: 22.18.0
       - key: NODE_ENV
         value: production
-      - key: DATA_DIR
-        value: /var/data
       - key: GEMINI_API_KEY
         sync: false
       - key: ALLOWED_ORIGINS
         value: https://manak-ui.github.io
-    disk:
-      name: kwg-arena-sqlite
-      mountPath: /var/data
-      sizeGB: 1
+    # To persist SQLite across restarts on a paid Render Starter plan,
+    # change plan above to starter, add DATA_DIR=/var/data, and attach a 1GB disk at /var/data.
