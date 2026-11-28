@@ -13,8 +13,38 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;700;900&family=Outfit:wght@500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   </head>
-  <body class="antialiased selection:bg-[#a855f7] selection:text-white">
+  <body class="antialiased selection:bg-[#a855f7] selection:text-white" style="background-color:#070412;color:#f5f3ff;">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        var entrySrc = '/src/' + 'main.tsx';
+        var rawEntry = document.querySelector('script[src="' + entrySrc + '"]');
+        if (!rawEntry) return;
+        function tryRedirectToDocs() {
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var host = window.location.hostname || '';
+          if (window.location.protocol !== 'file:' && !/\.github\.io$/i.test(host)) return;
+          var path = window.location.pathname || '/';
+          var targetDocs =
+            /^\/XTRRECOVERY(\/|$)/i.test(path)
+              ? '/XTRRECOVERY/docs/'
+              : path.endsWith('/')
+              ? path + 'docs/'
+              : path + '/docs/';
+          if (/\/docs\/$/i.test(path)) return;
+          fetch(targetDocs + 'index.html', { method: 'GET' })
+            .then(function (r) {
+              if (r.ok) {
+                window.location.replace(targetDocs + window.location.search + window.location.hash);
+              }
+            })
+            .catch(function () {});
+        }
+        rawEntry.addEventListener('error', tryRedirectToDocs);
+        window.setTimeout(tryRedirectToDocs, 500);
+      })();
+    </script>
   </body>
 </html>

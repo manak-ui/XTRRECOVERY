@@ -2719,7 +2719,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                     <div className="md:col-span-4 flex justify-end">
                       <img
-                        src={gameThumb}
+                        src={resolveAssetUrl(gameThumb)}
                         alt="Thumbnail preview"
                         className="w-36 h-24 object-cover rounded-xl border border-[#e6e3da] bg-[#f6f5f1]"
                       />

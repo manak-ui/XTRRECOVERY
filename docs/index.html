@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" data-theme="neon" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KWG Arena — Gaming & Wallet Platform</title>
+    <meta name="description" content="Play KWG Game and curated interactive titles with personal PIN protection, dynamic UPI wallet deposits, complete activity history, and full admin management." />
+    <meta property="og:title" content="KWG Arena — Gaming & Wallet Platform" />
+    <meta property="og:description" content="Play KWG Game and curated interactive titles with personal PIN protection, dynamic UPI wallet deposits, complete activity history, and full admin management." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;700;900&family=Outfit:wght@500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script type="module" crossorigin src="./assets/index-CDOl3T5B.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DY1tsMcL.css">
+  </head>
+  <body class="antialiased selection:bg-[#a855f7] selection:text-white" style="background-color:#070412;color:#f5f3ff;">
+    <div id="root"></div>
+    <script>
+      (function () {
+        var entrySrc = '/src/' + 'main.tsx';
+        var rawEntry = document.querySelector('script[src="' + entrySrc + '"]');
+        if (!rawEntry) return;
+        function tryRedirectToDocs() {
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var host = window.location.hostname || '';
+          if (window.location.protocol !== 'file:' && !/\.github\.io$/i.test(host)) return;
+          var path = window.location.pathname || '/';
+          var targetDocs =
+            /^\/XTRRECOVERY(\/|$)/i.test(path)
+              ? '/XTRRECOVERY/docs/'
+              : path.endsWith('/')
+              ? path + 'docs/'
+              : path + '/docs/';
+          if (/\/docs\/$/i.test(path)) return;
+          fetch(targetDocs + 'index.html', { method: 'GET' })
+            .then(function (r) {
+              if (r.ok) {
+                window.location.replace(targetDocs + window.location.search + window.location.hash);
+              }
+            })
+            .catch(function () {});
+        }
+        rawEntry.addEventListener('error', tryRedirectToDocs);
+        window.setTimeout(tryRedirectToDocs, 500);
+      })();
+    </script>
+  </body>
+</html>

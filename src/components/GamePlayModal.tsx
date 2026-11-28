@@ -209,6 +209,7 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
   aiPredictionsRef.current = aiPredictions;
   const aiInFlightRef = useRef<Set<string>>(new Set());
   const aiLastAttemptRef = useRef<Map<string, number>>(new Map());
+  const publishedAiSignalLockRef = useRef<Map<string, WingoPredictionResult>>(new Map());
 
   const predictionCacheRef = useRef<Map<string, WingoPredictionResult>>(new Map());
 
@@ -381,12 +382,32 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
           clockMode,
           clientResults: resultsByIntervalRef.current[targetInterval] || [],
         });
-        const aiPred = res?.prediction;
+        const rawAiPred = res?.prediction;
         if (
-          !aiPred ||
-          (aiPred.label !== 'BIG' && aiPred.label !== 'SMALL' && aiPred.label !== 'SKIP')
+          !rawAiPred ||
+          (rawAiPred.label !== 'BIG' && rawAiPred.label !== 'SMALL' && rawAiPred.label !== 'SKIP')
         ) {
           throw new Error('AI prediction returned an incomplete payload.');
+        }
+        const lockKey = `${game.slug}:${targetInterval}:${targetPeriodId}`;
+        const existingInState = aiPredictionsRef.current[aiKey];
+        const lockedDirectional =
+          publishedAiSignalLockRef.current.get(lockKey) ||
+          (existingInState &&
+          (existingInState.label === 'BIG' || existingInState.label === 'SMALL')
+            ? existingInState
+            : undefined);
+
+        // Never downgrade an already-published BIG or SMALL prediction to SKIP midway through the period
+        const aiPred =
+          rawAiPred.label === 'SKIP' && lockedDirectional ? lockedDirectional : rawAiPred;
+
+        if (aiPred.label === 'BIG' || aiPred.label === 'SMALL') {
+          publishedAiSignalLockRef.current.set(lockKey, aiPred);
+          if (publishedAiSignalLockRef.current.size > 60) {
+            const oldestKey = publishedAiSignalLockRef.current.keys().next().value;
+            if (oldestKey) publishedAiSignalLockRef.current.delete(oldestKey);
+          }
         }
         if (Array.isArray(res.recentResults) && res.recentResults.length > 0) {
           setResultsByInterval((prev) => ({
@@ -610,6 +631,16 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
     const amt = sessionActive ? baseDeposit : Number.isNaN(parsed) || parsed < 10 ? 100 : parsed;
     return computeLevelSplit(amt, maxLevels, splitMode);
   }, [depositInput, baseDeposit, maxLevels, splitMode, sessionActive]);
+
+  const isWaitingGeminiAi = useMemo(() => {
+    if (!useGeminiAi || !aiUnlocked || aiStatus === 'error') return false;
+    const aiKey = `${wingoInterval}:${clock.periodId}`;
+    const aiPred = aiPredictions[aiKey];
+    return !(
+      aiPred &&
+      (aiPred.label === 'BIG' || aiPred.label === 'SMALL' || aiPred.label === 'SKIP')
+    );
+  }, [useGeminiAi, aiUnlocked, aiStatus, aiPredictions, wingoInterval, clock.periodId]);
 
   const currentSignal = useMemo(() => {
     const aiKey = `${wingoInterval}:${clock.periodId}`;
@@ -1283,13 +1314,16 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                 <span>Menu</span>
                 <span
                   className={`font-orbitron text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                    currentSignal.label === 'INSUFFICIENT_DATA' || currentSignal.label === 'SKIP'
+                    isWaitingGeminiAi
+                      ? 'bg-purple-500/20 text-purple-200 border border-purple-400/40'
+                      : currentSignal.label === 'INSUFFICIENT_DATA' || currentSignal.label === 'SKIP'
                       ? 'bg-amber-400/20 text-amber-300 border border-amber-400/40'
                       : activePane === 'menu'
                       ? 'bg-black/25 text-current'
                       : 'bg-slate-800 text-slate-100'
                   }`}
                   style={
+                    !isWaitingGeminiAi &&
                     activePane !== 'menu' &&
                     currentSignal.label !== 'INSUFFICIENT_DATA' &&
                     currentSignal.label !== 'SKIP'
@@ -1298,7 +1332,11 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                   }
                 >
                   {wingoInterval.toUpperCase()} · {timerFormatted} ·{' '}
-                  {currentSignal.label === 'INSUFFICIENT_DATA' ? 'SYNCING' : currentSignal.label}
+                  {isWaitingGeminiAi
+                    ? 'AI...'
+                    : currentSignal.label === 'INSUFFICIENT_DATA'
+                    ? 'SYNCING'
+                    : currentSignal.label}
                 </span>
               </button>
             )}
@@ -1549,7 +1587,9 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                       <div className="grid grid-cols-2 md:grid-cols-1 gap-2.5">
                         <div className="bg-black/45 border border-white/10 rounded-xl px-4 py-3 text-left">
                           <div className="text-[10px] text-slate-400 uppercase tracking-wider">
-                            {currentSignal.label === 'INSUFFICIENT_DATA'
+                            {isWaitingGeminiAi
+                              ? 'AI Analysis'
+                              : currentSignal.label === 'INSUFFICIENT_DATA'
                               ? 'Data Status'
                               : currentSignal.label === 'SKIP'
                               ? 'Signal Clarity'
@@ -1558,14 +1598,17 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                           <div
                             className="font-orbitron text-xl font-black tabular-nums mt-0.5"
                             style={{
-                              color:
-                                currentSignal.label === 'INSUFFICIENT_DATA' ||
-                                currentSignal.label === 'SKIP'
-                                  ? '#fbbf24'
-                                  : theme.accent,
+                              color: isWaitingGeminiAi
+                                ? '#c084fc'
+                                : currentSignal.label === 'INSUFFICIENT_DATA' ||
+                                  currentSignal.label === 'SKIP'
+                                ? '#fbbf24'
+                                : theme.accent,
                             }}
                           >
-                            {currentSignal.label === 'INSUFFICIENT_DATA'
+                            {isWaitingGeminiAi
+                              ? 'ANALYZING'
+                              : currentSignal.label === 'INSUFFICIENT_DATA'
                               ? 'SYNCING'
                               : currentSignal.label === 'SKIP'
                               ? 'WAIT · SKIP'
@@ -1574,7 +1617,9 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                         </div>
                         <div className="bg-black/45 border border-white/10 rounded-xl px-4 py-3 text-left">
                           <div className="text-[10px] text-slate-400 uppercase tracking-wider">
-                            {currentSignal.label === 'INSUFFICIENT_DATA'
+                            {isWaitingGeminiAi
+                              ? 'Pending Signal'
+                              : currentSignal.label === 'INSUFFICIENT_DATA'
                               ? 'Data Requirement'
                               : currentSignal.label === 'SKIP'
                               ? 'Recommended Bet'
@@ -1583,7 +1628,9 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                               : `Active Bet (${sessionActive ? `L${currentLevel}` : 'Preview'})`}
                           </div>
                           <div className="font-orbitron text-xl font-black text-[#ffd700] tabular-nums mt-0.5">
-                            {currentSignal.label === 'INSUFFICIENT_DATA'
+                            {isWaitingGeminiAi
+                              ? 'SCANNING...'
+                              : currentSignal.label === 'INSUFFICIENT_DATA'
                               ? 'MIN 6 DRAWS'
                               : currentSignal.label === 'SKIP'
                               ? '₹0 (SKIP)'
@@ -1821,8 +1868,14 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                                 Color Prediction
                               </div>
                               {colorUnlocked ? (
-                                currentSignal.label === 'INSUFFICIENT_DATA' ||
-                                currentSignal.label === 'SKIP' ? (
+                                isWaitingGeminiAi ? (
+                                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                                    <span className="font-orbitron text-xs font-black px-2.5 py-0.5 rounded-md bg-purple-500/20 text-purple-200 border border-purple-400/40">
+                                      AI ANALYZING...
+                                    </span>
+                                  </div>
+                                ) : currentSignal.label === 'INSUFFICIENT_DATA' ||
+                                  currentSignal.label === 'SKIP' ? (
                                   <div className="mt-1 flex flex-wrap items-center gap-2">
                                     <span className="font-orbitron text-xs font-black px-2.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-400/40">
                                       {currentSignal.label === 'SKIP'
@@ -1880,8 +1933,14 @@ export const GamePlayModal: React.FC<GamePlayModalProps> = ({
                                 Number Prediction (0–9)
                               </div>
                               {numberUnlocked ? (
-                                currentSignal.label === 'INSUFFICIENT_DATA' ||
-                                currentSignal.label === 'SKIP' ? (
+                                isWaitingGeminiAi ? (
+                                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                                    <span className="font-orbitron text-xs font-black px-2.5 py-0.5 rounded-md bg-purple-500/20 text-purple-200 border border-purple-400/40">
+                                      AI ANALYZING...
+                                    </span>
+                                  </div>
+                                ) : currentSignal.label === 'INSUFFICIENT_DATA' ||
+                                  currentSignal.label === 'SKIP' ? (
                                   <div className="mt-1 flex flex-wrap items-center gap-2">
                                     <span className="font-orbitron text-xs font-black px-2.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-400/40">
                                       {currentSignal.label === 'SKIP'

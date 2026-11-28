@@ -109,10 +109,11 @@ export function resolveAssetUrl(rawUrl: string | null | undefined): string {
   ) {
     return val;
   }
-  const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL || './';
+  const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
   const cleanBase = base.endsWith('/') ? base : `${base}/`;
-  if (val.startsWith('/src/assets/') || val.startsWith('/assets/')) {
-    return `${cleanBase}${val.replace(/^\/+/, '')}`;
+  const normalized = val.replace(/^\/+/, '');
+  if (normalized.startsWith('src/assets/') || normalized.startsWith('assets/')) {
+    return `${cleanBase}${normalized}`;
   }
   return val;
 }

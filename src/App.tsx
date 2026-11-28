@@ -99,6 +99,18 @@ function getStoredTermsAcceptedAt(): string | null {
   }
 }
 
+function getInitialViewFromLocation(): PageView {
+  try {
+    const hash = (window.location.hash || '').replace(/^#\/?/, '').toLowerCase();
+    if (hash === 'guide' || hash === 'auth' || hash === 'games') {
+      return hash;
+    }
+  } catch {
+    // ignore
+  }
+  return 'games';
+}
+
 const STATIC_PUBLIC_GAMES: GameSummary[] = [
   {
     id: 1,
@@ -286,7 +298,7 @@ const STATIC_PUBLIC_GAMES: GameSummary[] = [
 
 export default function App() {
   const [appTheme, setAppTheme] = useState<AppTheme>(getStoredTheme);
-  const [view, setView] = useState<PageView>('games');
+  const [view, setView] = useState<PageView>(getInitialViewFromLocation);
   const [guideInitialTab, setGuideInitialTab] = useState<'guide' | 'terms'>('guide');
   const [termsAcceptedAt, setTermsAcceptedAt] = useState<string | null>(getStoredTermsAcceptedAt);
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -362,15 +374,30 @@ export default function App() {
     void loadPlatformConfig();
   }, [loadPlatformConfig]);
 
+  useEffect(() => {
+    try {
+      const hashTarget =
+        view === 'games' || view === 'guide' || view === 'auth' ? `#/${view}` : '';
+      if (hashTarget && window.location.hash !== hashTarget) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${hashTarget}`);
+      }
+    } catch {
+      // ignore history errors
+    }
+  }, [view]);
+
   const loadGames = useCallback(async () => {
     setGamesLoading(true);
     try {
       const res = await apiRequest<{ games: GameSummary[] }>('/api/games');
       setGames(Array.isArray(res.games) ? res.games : []);
     } catch (err) {
+      const onGithubPages =
+        typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
       const isStaticHost =
-        err instanceof ApiError &&
-        (err.status === 404 || err.status === 405 || Boolean(err.data?.isStaticHtml));
+        onGithubPages ||
+        (err instanceof ApiError &&
+          (err.status === 404 || err.status === 405 || Boolean(err.data?.isStaticHtml)));
       if (isStaticHost) {
         setGames((prev) => (prev.length > 0 ? prev : STATIC_PUBLIC_GAMES));
       }

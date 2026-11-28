@@ -1863,6 +1863,7 @@ async function startServer() {
     string,
     {
       expiresAt: number;
+      latestIssue: string;
       payload: {
         prediction: Record<string, unknown>;
         recentResults: Array<{ issueNumber: string; number: number; actualResult: 'BIG' | 'SMALL' }>;
@@ -1965,6 +1966,82 @@ async function startServer() {
     }
   }
 
+  function getLockedPublishedPredictionForPeriod(
+    userId: number,
+    gameSlug: string,
+    interval: '30s' | '1m',
+    periodId: string
+  ): Record<string, unknown> | null {
+    try {
+      const row = db
+        .prepare(
+          `SELECT signal, digit, color, has_violet, confidence, selected_strategy, strategy_tag, reason_summary
+           FROM ai_prediction_history
+           WHERE user_id = ? AND game_slug = ? AND interval = ? AND period_id = ?
+           LIMIT 1`
+        )
+        .get(userId, gameSlug, interval, periodId) as
+        | {
+            signal?: string;
+            digit?: number;
+            color?: string;
+            has_violet?: number;
+            confidence?: number;
+            selected_strategy?: string;
+            strategy_tag?: string;
+            reason_summary?: string;
+          }
+        | undefined;
+      if (!row || (row.signal !== 'BIG' && row.signal !== 'SMALL')) {
+        return null;
+      }
+      const prob = Math.max(58, Math.min(94, Number(row.confidence) || 64));
+      return {
+        label: row.signal,
+        number: Math.max(0, Math.min(9, Math.round(Number(row.digit) || 0))),
+        color: row.color === 'GREEN' ? 'GREEN' : 'RED',
+        hasViolet: Boolean(row.has_violet),
+        prob,
+        sureshot: prob >= 84,
+        allWalletSureshot: prob >= 90 && String(row.strategy_tag || '').includes('3/3'),
+        source: 'gemini-ai' as const,
+        selectedStrategy: String(row.selected_strategy || 'Autonomous 3-Strategy AI'),
+        dataProblem: false,
+        strategyTag: String(row.strategy_tag || 'AI LOCKED CALL'),
+        reasonSummary: String(row.reason_summary || `Locked ${row.signal} call for period ${periodId}.`),
+        interval,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function getRecentConsecutiveSkipCount(
+    userId: number,
+    gameSlug: string,
+    interval: '30s' | '1m',
+    currentPeriodId: string
+  ): number {
+    try {
+      const rows = db
+        .prepare(
+          `SELECT signal FROM ai_prediction_history
+           WHERE user_id = ? AND game_slug = ? AND interval = ? AND period_id != ?
+           ORDER BY LENGTH(period_id) DESC, period_id DESC, id DESC
+           LIMIT 8`
+        )
+        .all(userId, gameSlug, interval, currentPeriodId) as Array<{ signal?: string }>;
+      let count = 0;
+      for (const r of rows) {
+        if (r.signal === 'SKIP') count += 1;
+        else break;
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
   function evaluateDrawConfusion(
     historyDesc: Array<{ issueNumber: string; number: number; actualResult: 'BIG' | 'SMALL' }>,
     combinedEngine: ReturnType<typeof runCombinedWingoEngine>
@@ -2029,6 +2106,7 @@ async function startServer() {
         : sb + ss > 0
         ? ss / (sb + ss)
         : 0.5;
+    const markovSample = newest.actualResult === 'BIG' ? bb + bs : sb + ss;
     const bigramTotal = bigramNextBig + bigramNextSmall;
     const trigramTotal = trigramNextBig + trigramNextSmall;
 
@@ -2045,33 +2123,64 @@ async function startServer() {
             combinedEngine.strategies.momentumTrend,
             combinedEngine.strategies.dragonContrarian,
           ];
-    const hasBigVote = effStratList.some((s) => s.signal === 'BIG');
-    const hasSmallVote = effStratList.some((s) => s.signal === 'SMALL');
+    const bigVotes = effStratList.filter((s) => s.signal === 'BIG').length;
+    const smallVotes = effStratList.filter((s) => s.signal === 'SMALL').length;
+    const hasBigVote = bigVotes > 0;
+    const hasSmallVote = smallVotes > 0;
     const allNeutral = effStratList.every((s) => s.signal === 'NEUTRAL');
+    const absCombined = Math.abs(combinedEngine.combinedScore);
+    const bigConfs = effStratList.filter((s) => s.signal === 'BIG').map((s) => s.confidence);
+    const smallConfs = effStratList.filter((s) => s.signal === 'SMALL').map((s) => s.confidence);
+    const alignedConfs = combinedEngine.finalSignal === 'SMALL' ? smallConfs : bigConfs;
+    const avgAlignedConf =
+      alignedConfs.length > 0
+        ? Math.round(alignedConfs.reduce((a, b) => a + b, 0) / alignedConfs.length)
+        : 0;
+    const maxDirectionalConf =
+      alignedConfs.length > 0 ? Math.max(...alignedConfs) : 0;
+    const isOneVsOneTie = bigVotes > 0 && bigVotes === smallVotes;
+
+    const hasConsensusEdge =
+      combinedEngine.consensusType === 'THREE-WAY AGREEMENT' ||
+      (combinedEngine.consensusType === 'MAJORITY SIGNAL' &&
+        (bigVotes === 0 || smallVotes === 0 || avgAlignedConf >= 64 || absCombined >= 0.5)) ||
+      (!isOneVsOneTie &&
+        (bigVotes === 0 || smallVotes === 0) &&
+        (maxDirectionalConf >= 70 || absCombined >= 0.6)) ||
+      (effStratList.length === 1 &&
+        effStratList[0].signal !== 'NEUTRAL' &&
+        effStratList[0].confidence >= 58);
+
+    const hasEmpiricalEdge =
+      streakLen >= 3 ||
+      (zigLen >= 5 && chopRatio >= 0.7) ||
+      Math.abs(bigCount10 - smallCount10) >= 4 ||
+      (markovSample >= 5 && Math.abs(markovStayFromNewest - 0.5) >= 0.14) ||
+      (bigramTotal >= 3 && Math.abs(bigramNextBig - bigramNextSmall) >= 2) ||
+      (trigramTotal >= 2 && Math.abs(trigramNextBig - trigramNextSmall) >= 2);
+
     const isConflictedEngine =
       allNeutral ||
-      (hasBigVote && hasSmallVote && Math.abs(combinedEngine.combinedScore) < 0.8) ||
-      (combinedEngine.consensusType === 'AUTONOMOUS WEIGHTED' &&
-        Math.abs(combinedEngine.combinedScore) < 0.72);
+      (isOneVsOneTie && absCombined < 0.5) ||
+      (hasBigVote && hasSmallVote && !hasConsensusEdge && absCombined < 0.5) ||
+      (combinedEngine.consensusType === 'AUTONOMOUS WEIGHTED' && !hasConsensusEdge && absCombined < 0.45);
     const isBalanced10 = Math.abs(bigCount10 - smallCount10) <= 2;
     const isMarkovTied = Math.abs(markovStayFromNewest - 0.5) <= 0.08;
-    const isBigramWeak = bigramTotal < 3 || Math.abs(bigramNextBig - bigramNextSmall) <= 1;
-    const isTrigramWeak = trigramTotal < 2 || Math.abs(trigramNextBig - trigramNextSmall) <= 1;
     const isAmbiguousChop = chopRatio >= 0.35 && chopRatio <= 0.65;
 
     let confusionScore = 0;
-    if (isConflictedEngine) confusionScore += 2;
-    if (isBalanced10) confusionScore += 1;
-    if (isMarkovTied) confusionScore += 1;
-    if (isBigramWeak && isTrigramWeak) confusionScore += 1;
-    if (isAmbiguousChop && streakLen <= 2) confusionScore += 1;
-    if (combinedEngine.consensusType === 'THREE-WAY AGREEMENT') confusionScore -= 2;
-    if (streakLen >= 3 || chopRatio >= 0.72 || Math.abs(bigCount10 - smallCount10) >= 6) {
-      confusionScore -= 1;
-    }
+    if (isConflictedEngine) confusionScore += 3;
+    if (isOneVsOneTie) confusionScore += 2;
+    else if (hasBigVote && hasSmallVote && !hasConsensusEdge) confusionScore += 1;
+    if (isBalanced10 && !hasEmpiricalEdge) confusionScore += 1;
+    if (isMarkovTied && isAmbiguousChop && !hasEmpiricalEdge) confusionScore += 1;
+    if (hasConsensusEdge) confusionScore -= 3;
+    if (hasEmpiricalEdge) confusionScore -= 2;
     confusionScore = Math.max(0, Math.min(6, confusionScore));
     const highConfusion =
-      confusionScore >= 3 && combinedEngine.consensusType !== 'THREE-WAY AGREEMENT';
+      (allNeutral ||
+        (isOneVsOneTie && !hasEmpiricalEdge) ||
+        (confusionScore >= 3 && !hasConsensusEdge && !hasEmpiricalEdge));
 
     return {
       streakLen,
@@ -2082,6 +2191,8 @@ async function startServer() {
       smallCount10,
       confusionScore,
       highConfusion,
+      hasConsensusEdge,
+      hasEmpiricalEdge,
       bb,
       bs,
       sb,
@@ -2104,38 +2215,58 @@ async function startServer() {
     confusion: ReturnType<typeof evaluateDrawConfusion>,
     interval: '30s' | '1m'
   ) {
-    const activeConfs = [
+    const activeStratList = [
       combinedEngine.strategies.patternBrain,
       combinedEngine.strategies.momentumTrend,
       combinedEngine.strategies.dragonContrarian,
-    ]
-      .filter((s) => (combinedEngine.activeCount > 0 ? s.active : true))
-      .map((s) => s.confidence);
-    const avgConf =
-      activeConfs.length > 0
-        ? Math.round(activeConfs.reduce((a, b) => a + b, 0) / activeConfs.length)
-        : 60;
+    ].filter((s) => (combinedEngine.activeCount > 0 ? s.active : true));
+    const effStratList =
+      activeStratList.length > 0
+        ? activeStratList
+        : [
+            combinedEngine.strategies.patternBrain,
+            combinedEngine.strategies.momentumTrend,
+            combinedEngine.strategies.dragonContrarian,
+          ];
+    const targetDir: 'BIG' | 'SMALL' = combinedEngine.finalSignal === 'SMALL' ? 'SMALL' : 'BIG';
+    const alignedStrats = effStratList.filter(
+      (s) =>
+        s.signal === targetDir ||
+        (s.signal === 'NEUTRAL' &&
+          ((targetDir === 'BIG' && s.directionalScore > 0.15) ||
+            (targetDir === 'SMALL' && s.directionalScore < -0.15)))
+    );
+    const opposingStrats = effStratList.filter(
+      (s) => s.signal !== 'NEUTRAL' && s.signal !== targetDir
+    );
+    const baseAlignedConf =
+      alignedStrats.length > 0
+        ? Math.round(alignedStrats.reduce((a, s) => a + s.confidence, 0) / alignedStrats.length)
+        : Math.round(52 + Math.min(18, Math.abs(combinedEngine.combinedScore) * 10));
+    const consensusBonus =
+      combinedEngine.consensusType === 'THREE-WAY AGREEMENT'
+        ? 5
+        : combinedEngine.consensusType === 'MAJORITY SIGNAL' && opposingStrats.length === 0
+        ? 3
+        : combinedEngine.consensusType === 'SINGLE STRATEGY'
+        ? 2
+        : 0;
+    const isOneVsOneTie =
+      opposingStrats.length > 0 &&
+      effStratList.filter((s) => s.signal === targetDir).length === opposingStrats.length;
+    const conflictPenalty = opposingStrats.length * 7 + (isOneVsOneTie && !confusion.hasEmpiricalEdge ? 8 : 0);
+    const empiricalBonus = confusion.hasEmpiricalEdge && opposingStrats.length === 0 ? 3 : 0;
     const estConf = Math.min(
       92,
-      Math.max(
-        48,
-        avgConf +
-          (combinedEngine.consensusType === 'THREE-WAY AGREEMENT'
-            ? 5
-            : combinedEngine.consensusType === 'MAJORITY SIGNAL'
-            ? 1
-            : -4)
-      )
+      Math.max(44, baseAlignedConf + consensusBonus + empiricalBonus - conflictPenalty)
     );
     const shouldSkip =
-      confusion.highConfusion ||
       combinedEngine.finalSignal === 'INSUFFICIENT DATA' ||
-      estConf < 64;
+      (confusion.highConfusion && estConf < 64) ||
+      estConf < 59;
     const label: 'BIG' | 'SMALL' | 'SKIP' = shouldSkip
       ? 'SKIP'
-      : combinedEngine.finalSignal === 'SMALL'
-      ? 'SMALL'
-      : 'BIG';
+      : targetDir;
     let pickedNum = combinedEngine.suggestedDigit;
     if (label === 'BIG' && pickedNum < 5) pickedNum += 5;
     else if (label === 'SMALL' && pickedNum >= 5) pickedNum -= 5;
@@ -2420,8 +2551,48 @@ async function startServer() {
       const sCfg = platformCfg.strategyConfig;
       const stratKey = `${sCfg.patternBrainEnabled ? 1 : 0}${sCfg.momentumTrendEnabled ? 1 : 0}${sCfg.dragonContrarianEnabled ? 1 : 0}`;
       const cacheKey = `${periodId}:${interval}:${gameSlug}:${clockMode}:${platformCfg.predictorMode}:${stratKey}`;
+
+      // Never change an already-published BIG or SMALL prediction to SKIP midway through the period
+      const lockedPrediction = getLockedPublishedPredictionForPeriod(
+        authUser.id,
+        gameSlug,
+        interval,
+        periodId
+      );
+      if (lockedPrediction) {
+        const recentLive = loadStoredLiveDraws(interval, 30);
+        res.json({
+          prediction: {
+            ...lockedPrediction,
+            analyzedCount: recentLive.length,
+            lastResultsPreview: recentLive.slice(0, 5).map((r) => ({
+              issueShort: r.issueNumber.slice(-4),
+              number: r.number,
+              actualResult: r.actualResult,
+              color: computeWingoColorMeta(r.number).color,
+            })),
+          },
+          recentResults: recentLive,
+          apiSource: 'locked-period',
+        });
+        return;
+      }
+
       const cached = aiPeriodCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
+      const cachedLabel = String(cached?.payload?.prediction?.label || '');
+      const rawClientProbe = Array.isArray(req.body?.clientResults) ? req.body.clientResults : [];
+      const newestClientIssue = String(rawClientProbe[0]?.issueNumber || '').trim();
+      const skipStaleByNewDraw =
+        cachedLabel === 'SKIP' &&
+        newestClientIssue &&
+        newestClientIssue !== cached?.latestIssue;
+
+      if (
+        cached &&
+        cached.expiresAt > Date.now() &&
+        !skipStaleByNewDraw &&
+        (cachedLabel === 'BIG' || cachedLabel === 'SMALL' || Date.now() < cached.expiresAt - 75_000)
+      ) {
         backfillMissedAiPeriodsForUser(
           authUser.id,
           gameSlug,
@@ -2655,9 +2826,23 @@ async function startServer() {
 
         const confusion = evaluateDrawConfusion(sortedHistory, combinedEngine);
         const { highConfusion, confusionScore } = confusion;
+        const recentConsecutiveSkips = getRecentConsecutiveSkipCount(
+          authUser.id,
+          gameSlug,
+          interval,
+          periodId
+        );
 
-        const effectiveRegimeHint = highConfusion ? 'HIGH_CONFUSION_CHOP_WAIT' : regimeHint;
+        const effectiveRegimeHint = highConfusion
+          ? 'CONFLICTED_LOW_EDGE_CAUTION'
+          : confusion.hasConsensusEdge
+          ? `CONSENSUS_${combinedEngine.consensusType.replace(/\s+/g, '_')}`
+          : regimeHint;
         const perf = combinedEngine.strategyPerformance;
+        const skipLoopGuidance =
+          recentConsecutiveSkips >= 2
+            ? `\nNOTE: The previous ${recentConsecutiveSkips} consecutive period(s) were SKIP. Freshly and independently re-evaluate the newly updated draws above — output BIG or SMALL if a genuine >=60% statistical edge now exists, and output SKIP only if this specific period is still genuinely deadlocked with no valid edge.`
+            : '';
         const contentsPayload = [
           `Target Game: ${gameName} (${gameSlug}, interval=${interval.toUpperCase()}, clock=${clockMode})`,
           `Target Period ID to Predict: ${periodId}`,
@@ -2680,12 +2865,12 @@ async function startServer() {
           ].join('\n'),
           `Most Recent Verified Live Draws (newest first):\n${formattedDraws}`,
           [
-            `ACCURACY & CAPITAL PROTECTION RULES FOR PERIOD ${periodId} (${interval.toUpperCase()}):`,
-            `1. Output "BIG", "SMALL", or "SKIP". Protecting the AI PASS user's balance from confusing coin-flip rounds is MORE IMPORTANT than forcing a guess.`,
-            `2. Output "SKIP" whenever signals conflict (e.g., strategies split BIG vs SMALL or NEUTRAL), last-10 BIG/SMALL is near balanced (4/6 to 6/4) with ~50% Markov stay rate and no clean zig-zag/streak, or true statistical confidence is below 64%.`,
-            `3. Output "BIG" or "SMALL" ONLY when there is a real, high-conviction edge (clear consensus, >=3x streak/exhaustion, strong >=70% zig-zag, or decisive Markov/bigram skew with confidence >= 65).`,
+            `INDEPENDENT PERIOD DECISION RULES FOR PERIOD ${periodId} (${interval.toUpperCase()}):`,
+            `1. Re-evaluate the newly updated draw history independently for this period. Output "BIG", "SMALL", or "SKIP" based strictly on actual statistical edge and confidence.`,
+            `2. Output "BIG" or "SMALL" whenever a valid statistical edge exists (strategy consensus, active single-strategy edge, streak/exhaustion, zig-zag alternation, 10R/20R skew, or Markov/bigram/trigram edge with confidence >= 60). Do NOT unnecessarily SKIP valid setups just because last-10 is near 4/6–6/4.`,
+            `3. Output "SKIP" ONLY when active signals genuinely conflict head-to-head or are flat/neutral with no reliable empirical edge (true coin-flip round, confidence < 60). Never force a random BIG/SMALL guess when confidence is genuinely below 60.${skipLoopGuidance}`,
             `4. Put the exact chosen strategy name (or "AI Confusion Guard (SKIP)" when skipping) in "selectedStrategy" and a short badge label in "strategyTag".`,
-            `5. Keep reasonSummary concise (under 160 chars), clearly stating why to bet BIG/SMALL or why to SKIP & wait.`,
+            `5. Keep reasonSummary concise (under 160 chars), clearly stating the quantitative reason for BIG/SMALL or SKIP.`,
             `6. Set allWalletSureshot=true ONLY when all 3 strategies unanimously align AND confidence >= 90 (never when label=SKIP).`,
           ].join('\n'),
         ].join('\n\n');
@@ -2693,7 +2878,7 @@ async function startServer() {
         const baseConfig = {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            `You are a disciplined multi-strategy Wingo ${interval === '30s' ? '30-Second' : '1-Minute'} quantitative analyst protecting AI PASS members from low-edge rounds. Rules: BIG = digits 5,6,7,8,9; SMALL = digits 0,1,2,3,4. Colors: 1,3,7,9=GREEN; 2,4,6,8=RED; 5=GREEN+VIOLET; 0=RED+VIOLET. Evaluate Pattern Brain AI, Momentum Trend Follow, Dragon Contrarian Reversal, Markov/Bigram/Trigram frequencies, and walk-forward hit rates. Output BIG or SMALL only when a clear statistical edge exists (confidence >= 65). Whenever the board is confusing, choppy, conflicted, or near a 50/50 coin flip, output SKIP to advise waiting for the next clear setup.`,
+            `You are a disciplined multi-strategy Wingo ${interval === '30s' ? '30-Second' : '1-Minute'} quantitative analyst. Rules: BIG = digits 5,6,7,8,9; SMALL = digits 0,1,2,3,4. Colors: 1,3,7,9=GREEN; 2,4,6,8=RED; 5=GREEN+VIOLET; 0=RED+VIOLET. Independently analyze Pattern Brain AI, Momentum Trend Follow, Dragon Contrarian Reversal, Markov/Bigram/Trigram frequencies, and walk-forward hit rates for each new period. Output BIG or SMALL whenever a real statistical edge exists (confidence >= 60). Output SKIP only when active signals genuinely conflict with no reliable edge — never skip valid setups unnecessarily, and never force blind guesses when confidence is low.`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -2789,13 +2974,14 @@ async function startServer() {
           }
 
           let prediction: Record<string, unknown>;
+          const fallbackPred = buildEngineFallbackPrediction(
+            sortedHistory,
+            combinedEngine,
+            confusion,
+            interval
+          );
           if (!parsed) {
-            prediction = buildEngineFallbackPrediction(
-              sortedHistory,
-              combinedEngine,
-              confusion,
-              interval
-            );
+            prediction = fallbackPred;
           } else {
             const rawLabel =
               parsed.label === 'SKIP'
@@ -2808,21 +2994,43 @@ async function startServer() {
                 ? 'SMALL'
                 : 'BIG';
 
-            const rawConf = Math.max(40, Math.min(94, Math.round(Number(parsed.confidence) || 64)));
-            const shouldSkip =
-              rawLabel === 'SKIP' ||
-              rawConf < 64 ||
-              (highConfusion && rawConf < 74);
+            const rawConf = Math.max(40, Math.min(94, Math.round(Number(parsed.confidence) || 62)));
+            const strongEngineConsensus =
+              combinedEngine.finalSignal !== 'INSUFFICIENT DATA' &&
+              fallbackPred.label !== 'SKIP' &&
+              (combinedEngine.consensusType === 'THREE-WAY AGREEMENT' ||
+                (combinedEngine.consensusType === 'MAJORITY SIGNAL' &&
+                  confusion.hasConsensusEdge) ||
+                (combinedEngine.consensusType === 'SINGLE STRATEGY' && fallbackPred.prob >= 62) ||
+                (recentConsecutiveSkips >= 3 && fallbackPred.prob >= 60));
 
-            const label: 'BIG' | 'SMALL' | 'SKIP' = shouldSkip
-              ? 'SKIP'
-              : rawLabel === 'SMALL'
-              ? 'SMALL'
-              : 'BIG';
+            let shouldSkip = false;
+            if (rawLabel === 'SKIP') {
+              shouldSkip = !strongEngineConsensus || confusion.highConfusion;
+            } else {
+              shouldSkip = rawConf < 59 || (confusion.highConfusion && rawConf < 65);
+            }
 
-            let pickedNum = Number.isFinite(Number(parsed.number))
-              ? Math.max(0, Math.min(9, Math.round(Number(parsed.number))))
-              : combinedEngine.suggestedDigit;
+            const overriddenSkipToSignal = rawLabel === 'SKIP' && !shouldSkip;
+            const resolvedDirection: 'BIG' | 'SMALL' =
+              overriddenSkipToSignal
+                ? fallbackPred.label === 'SMALL'
+                  ? 'SMALL'
+                  : 'BIG'
+                : rawLabel === 'SMALL'
+                ? 'SMALL'
+                : rawLabel === 'BIG'
+                ? 'BIG'
+                : combinedEngine.finalSignal === 'SMALL'
+                ? 'SMALL'
+                : 'BIG';
+
+            const label: 'BIG' | 'SMALL' | 'SKIP' = shouldSkip ? 'SKIP' : resolvedDirection;
+
+            let pickedNum =
+              overriddenSkipToSignal || !Number.isFinite(Number(parsed.number))
+                ? fallbackPred.number
+                : Math.max(0, Math.min(9, Math.round(Number(parsed.number))));
 
             if (label === 'BIG' && pickedNum < 5) {
               pickedNum = pickedNum + 5;
@@ -2834,7 +3042,9 @@ async function startServer() {
             const prob =
               label === 'SKIP'
                 ? Math.max(35, Math.min(58, rawConf))
-                : Math.max(64, Math.min(94, rawConf));
+                : overriddenSkipToSignal
+                ? fallbackPred.prob
+                : Math.max(59, Math.min(94, rawConf));
             const allWalletSureshot =
               label !== 'SKIP' &&
               combinedEngine.consensusType === 'THREE-WAY AGREEMENT' &&
@@ -2844,6 +3054,8 @@ async function startServer() {
             const chosenStrat =
               label === 'SKIP'
                 ? 'AI Confusion Guard (SKIP)'
+                : overriddenSkipToSignal
+                ? fallbackPred.selectedStrategy
                 : String(
                     parsed.selectedStrategy ||
                       combinedEngine.selectedApproach ||
@@ -2869,15 +3081,19 @@ async function startServer() {
               strategyTag:
                 label === 'SKIP'
                   ? 'AI SKIP GUARD · WAIT'
+                  : overriddenSkipToSignal
+                  ? fallbackPred.strategyTag
                   : String(parsed.strategyTag || `${combinedEngine.agreementLabel} ${chosenStrat}`).slice(0, 56),
               reasonSummary: String(
                 label === 'SKIP'
                   ? rawLabel === 'SKIP' && parsed.reasonSummary
                     ? parsed.reasonSummary
                     : skipDefaultReason
+                  : overriddenSkipToSignal
+                  ? fallbackPred.reasonSummary
                   : parsed.reasonSummary ||
-                      combinedEngine.summaryReason ||
-                      `Gemini AI analyzed ${sortedHistory.length} live draws.`
+                    combinedEngine.summaryReason ||
+                    `Gemini AI analyzed ${sortedHistory.length} live draws.`
               ).slice(0, 220),
               analyzedCount: sortedHistory.length,
               interval,
@@ -2898,6 +3114,7 @@ async function startServer() {
           };
           aiPeriodCache.set(cacheKey, {
             expiresAt: Date.now() + 90_000,
+            latestIssue: sortedHistory[0]?.issueNumber || '',
             payload: resultPayload,
           });
           if (aiPeriodCache.size > 40) {
@@ -4260,6 +4477,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    app.use('/XTRRECOVERY', express.static(distDir));
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');

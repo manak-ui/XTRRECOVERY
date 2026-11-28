@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KWG Arena — Redirecting...</title>
+    <script>
+      (function () {
+        var path = window.location.pathname || '/';
+        var target = /^\/XTRRECOVERY(\/|$)/i.test(path) ? '/XTRRECOVERY/docs/' : '/';
+        fetch(target + 'index.html', { method: 'GET' })
+          .then(function (r) {
+            window.location.replace((r.ok ? target : '/XTRRECOVERY/') + window.location.search + window.location.hash);
+          })
+          .catch(function () {
+            window.location.replace('/XTRRECOVERY/' + window.location.search + window.location.hash);
+          });
+      })();
+    </script>
+  </head>
+  <body style="background-color:#070412;color:#f5f3ff;"></body>
+</html>
