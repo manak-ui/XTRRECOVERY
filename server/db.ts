@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { KWG_DEFAULT_HTML } from './kwgDefaultGame.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }

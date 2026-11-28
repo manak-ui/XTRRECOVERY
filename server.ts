@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import QRCode from 'qrcode';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   db,
@@ -4577,6 +4576,7 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -4596,7 +4596,7 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = isProd ? Number(process.env.PORT || 3000) : 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KWG Arena server listening on http://0.0.0.0:${PORT}`);
   });

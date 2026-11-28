@@ -18,15 +18,21 @@ import {
   Brain,
   ExternalLink,
   Smartphone,
+  ServerCrash,
 } from 'lucide-react';
 import {
   ApiError,
   apiRequest,
   formatCurrency,
   formatDateTime,
+  getConfiguredApiBaseUrl,
+  getConnectionState,
   getTelegramDisplayHandle,
+  isStaticGithubPagesOrigin,
   normalizeTelegramSupportUrl,
   setAuthToken,
+  subscribeConnectionStatus,
+  type BackendConnectionState,
 } from '../api';
 import type { BanInfo, PlatformConfig, UserProfile } from '../types';
 import { TERMS_SECTIONS } from './GuideTermsView';
@@ -97,6 +103,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localBan, setLocalBan] = useState<BanInfo | null>(banBanner);
+  const [connState, setConnState] = useState<BackendConnectionState>(() => getConnectionState());
+
+  useEffect(() => {
+    return subscribeConnectionStatus(setConnState);
+  }, []);
 
   useEffect(() => {
     if (banBanner) {
@@ -303,6 +314,24 @@ export const AuthView: React.FC<AuthViewProps> = ({
             {mode === 'register' && !registrationsOpen && (
               <div className="mt-5 border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs sm:text-sm rounded-xl px-4 py-3">
                 New registrations are currently paused by the administrator. Existing players can still sign in.
+              </div>
+            )}
+
+            {isStaticGithubPagesOrigin() && !getConfiguredApiBaseUrl() && (
+              <div className="mt-5 border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs rounded-xl px-4 py-3 space-y-1.5 animate-fade-up">
+                <div className="font-extrabold flex items-center gap-2 text-amber-300">
+                  <ServerCrash className="w-4 h-4 shrink-0" />
+                  <span>Backend API Not Connected to GitHub Pages</span>
+                </div>
+                <p className="leading-relaxed text-amber-100/90">
+                  GitHub Pages only hosts static files and cannot run login, wallet, or Gemini AI routes. Deploy <code className="font-mono text-white">server.ts</code> on a Node host (e.g. Render, Railway, or Cloud Run) with <code className="font-mono text-white">GEMINI_API_KEY</code>, then set <code className="font-mono text-white">VITE_API_BASE_URL</code> in GitHub Repository Variables and redeploy.
+                </p>
+              </div>
+            )}
+
+            {connState.status === 'unreachable' && connState.message && !error && (
+              <div className="mt-5 border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-xs sm:text-sm rounded-xl px-4 py-3 animate-fade-up">
+                {connState.message}
               </div>
             )}
 
