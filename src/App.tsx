@@ -25,17 +25,24 @@ import {
   LogOut,
   User,
   ChevronDown,
+  RefreshCw,
+  WifiOff,
+  X,
 } from 'lucide-react';
 import {
   ApiError,
   apiRequest,
+  checkBackendHealth,
   formatCurrency,
   formatDateTime,
+  getConnectionState,
   getTelegramDisplayHandle,
   normalizeTelegramSupportUrl,
   resolveAssetUrl,
   setAuthToken,
   setOnBannedHandler,
+  subscribeConnectionStatus,
+  type BackendConnectionState,
 } from './api';
 import type {
   AiPlanId,
@@ -321,6 +328,11 @@ export default function App() {
   const userMenuRef = useRef<HTMLDivElement | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [wingoTicker, setWingoTicker] = useState(() => getWingo1MinClock('kwg-game'));
+  const [connectionState, setConnectionState] = useState<BackendConnectionState>(() =>
+    getConnectionState()
+  );
+  const [reconnecting, setReconnecting] = useState(false);
+  const [connectionBannerDismissed, setConnectionBannerDismissed] = useState(false);
   const rowScrollRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   useEffect(() => {
@@ -428,20 +440,58 @@ export default function App() {
     return () => setOnBannedHandler(null);
   }, []);
 
+  useEffect(() => {
+    return subscribeConnectionStatus((next) => {
+      setConnectionState(next);
+      if (next.status === 'connected') {
+        setConnectionBannerDismissed(false);
+      }
+    });
+  }, []);
+
   const refreshCurrentUser = useCallback(async () => {
     try {
-      const res = await apiRequest<{ user: UserProfile }>('/api/auth/me');
+      const res = await apiRequest<{ token?: string; user: UserProfile }>('/api/auth/me');
+      if (res.token) {
+        setAuthToken(res.token);
+      }
       if (res.user) {
         setUser(res.user);
       }
-    } catch {
-      // ignore if guest or banned (ban handler runs automatically on 403)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && !err.data?.isStaticHtml) {
+        setAuthToken(null);
+        setUser(null);
+      }
+      // Preserve current user state across transient network/5xx blips or static host checks
     }
   }, []);
+
+  const handleRetryConnection = useCallback(async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    setConnectionBannerDismissed(false);
+    try {
+      const health = await checkBackendHealth();
+      if (health.ok) {
+        await Promise.allSettled([loadPlatformConfig(), loadGames(), refreshCurrentUser()]);
+      }
+    } finally {
+      setReconnecting(false);
+    }
+  }, [reconnecting, loadPlatformConfig, loadGames, refreshCurrentUser]);
 
   useEffect(() => {
     void refreshCurrentUser();
   }, [refreshCurrentUser]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      void handleRetryConnection();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [handleRetryConnection]);
 
   useEffect(() => {
     const onFocus = () => {
@@ -921,6 +971,43 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Honest Connection Status & Recovery Bar (only shown on offline / unreachable / unconfigured static host) */}
+      {!connectionBannerDismissed &&
+        (connectionState.status === 'offline' ||
+          connectionState.status === 'unreachable' ||
+          connectionState.status === 'static-no-backend') && (
+          <div className="bg-rose-500/12 border-b border-rose-500/30 px-4 py-2.5">
+            <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-200">
+              <div className="flex items-center gap-2 min-w-0">
+                <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="font-semibold">
+                  {connectionState.message ||
+                    'Backend API connection unavailable. Some account, wallet, and Gemini AI actions require a live backend.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={reconnecting}
+                  onClick={() => void handleRetryConnection()}
+                  className="press-scale px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
+                  {reconnecting ? 'Checking...' : 'Retry Connection'}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss connection notice"
+                  onClick={() => setConnectionBannerDismissed(true)}
+                  className="p-1 rounded-lg hover:bg-white/10 text-rose-300 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
       <main className="flex-1">
         <div key={view} className="animate-view-enter">

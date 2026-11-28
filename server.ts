@@ -140,22 +140,80 @@ function getTokenFromRequest(req: Request): { token: string | null; viaCookie: b
   return { token: null, viaCookie: false };
 }
 
+function getAllowedCorsOrigins(req: Request): Set<string> {
+  const allowed = new Set<string>(['https://manak-ui.github.io']);
+
+  const addOrigin = (raw: string | undefined) => {
+    if (!raw) return;
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        allowed.add(parsed.origin);
+      }
+    } catch {
+      // ignore invalid origin string
+    }
+  };
+
+  addOrigin(process.env.APP_URL);
+  const extra = String(process.env.ALLOWED_ORIGINS || '').split(',');
+  for (const item of extra) {
+    addOrigin(item);
+  }
+
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (host) {
+    allowed.add(`https://${host}`);
+    allowed.add(`http://${host}`);
+  }
+
+  return allowed;
+}
+
+function isAllowedCorsOrigin(req: Request, originHeader: string | undefined): string | null {
+  if (!originHeader) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const normalized = parsed.origin;
+  if (
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '127.0.0.1'
+  ) {
+    return normalized;
+  }
+  const allowed = getAllowedCorsOrigins(req);
+  return allowed.has(normalized) ? normalized : null;
+}
+
 function verifyCookieCsrf(req: Request): boolean {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
-  if (req.headers['x-requested-with'] === 'XMLHttpRequest') return true;
 
   const origin = req.headers.origin;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  if (origin && host) {
+  if (origin) {
+    const allowedOrigin = isAllowedCorsOrigin(req, origin);
+    if (!allowedOrigin) return false;
+    if (req.headers['x-requested-with'] === 'XMLHttpRequest') return true;
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) return true;
+      return Boolean(host && new URL(allowedOrigin).host === host);
     } catch {
       return false;
     }
   }
-  return false;
+
+  return req.headers['x-requested-with'] === 'XMLHttpRequest';
 }
 
 function getSessionUser(token: string): DbUser | null {
@@ -549,10 +607,56 @@ function getPeriodRange(period: string): { start: string; end: string; label: st
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  app.use('/api', (req, res, next) => {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const allowedOrigin = isAllowedCorsOrigin(req, originHeader);
+    res.setHeader('Vary', 'Origin');
+
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Device-Id, X-Device-Fingerprint'
+      );
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (originHeader && !allowedOrigin) {
+        res.status(403).json({ error: 'Cross-origin request blocked by CORS policy.' });
+        return;
+      }
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '32mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    try {
+      db.prepare('SELECT 1 AS ok').get();
+      res.json({
+        ok: true,
+        status: 'healthy',
+        service: 'kwg-arena-api',
+        db: 'connected',
+        geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        timestamp: nowIso(),
+      });
+    } catch (err) {
+      console.error('Health check DB error:', err);
+      res.status(503).json({
+        ok: false,
+        status: 'degraded',
+        service: 'kwg-arena-api',
+        db: 'error',
+      });
+    }
   });
 
   app.get('/api/platform/config', (_req, res) => {
@@ -875,7 +979,10 @@ async function startServer() {
       db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(newExpiry, req.authToken);
       setSessionCookie(req, res, req.authToken);
     }
-    res.json({ user: serializeUser(req.user!) });
+    res.json({
+      token: req.authToken || undefined,
+      user: serializeUser(req.user!),
+    });
   });
 
   app.get('/api/games', (req, res) => {
